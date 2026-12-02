@@ -22,3 +22,6 @@ desktop.ini
 
 # ---- Project-specific large data ----
 WSB *.csv
+
+# API response cache
+.nempoint_cache/

@@ -7,8 +7,11 @@ without embedding API calls or transformation logic directly in notebooks.
 """
 
 import datetime as dt
+import gzip
+import hashlib
 import io
 import os
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
@@ -20,6 +23,21 @@ from dateutil.relativedelta import relativedelta
 NEMPOINT_URL = os.getenv("NEMPOINT_URL", "https://www.neopoint.com.au/data/query")
 NEMPOINT_API_KEY_ENV = "NEMPOINT_API_KEY"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
+
+
+# On-disk cache of raw query responses, keyed by a hash of the query text, so re-running
+# a month does not hit the API again. Configure with configure_cache().
+_CACHE = {"enabled": False, "refresh": False, "dir": Path(".nempoint_cache")}
+
+
+def configure_cache(enabled: bool = True, refresh: bool = False, directory: str | Path = ".nempoint_cache") -> None:
+    """Enable/disable the response cache. refresh=True ignores existing entries and overwrites them."""
+    _CACHE.update(enabled=enabled, refresh=refresh, dir=Path(directory))
+
+
+def _cache_path(query_string: str) -> Path:
+    digest = hashlib.sha256(" ".join(query_string.split()).encode("utf-8")).hexdigest()
+    return _CACHE["dir"] / f"{digest}.csv.gz"
 
 
 class NemPointQueryError(RuntimeError):
@@ -47,18 +65,30 @@ def qt_post_request(
     required_columns: Iterable[str] | None = None,
 ) -> pd.DataFrame:
     """Run a NemPoint CSV query with transport and schema validation."""
-    resolved_api_key = api_key or os.getenv(NEMPOINT_API_KEY_ENV)
-    if not resolved_api_key:
-        raise NemPointQueryError(f"Set {NEMPOINT_API_KEY_ENV} before querying NemPoint.")
     if not query_string.strip():
         raise ValueError("query_string must not be empty")
+    cache_file = _cache_path(query_string) if _CACHE["enabled"] else None
+    cached_text = None
+    if cache_file is not None and not _CACHE["refresh"] and cache_file.exists():
+        try:
+            cached_text = gzip.decompress(cache_file.read_bytes()).decode("utf-8")
+        except (OSError, EOFError):
+            cached_text = None  # corrupt entry: fall through and re-download
+
+    resolved_api_key = api_key or os.getenv(NEMPOINT_API_KEY_ENV)
+    if cached_text is None and not resolved_api_key:
+        raise NemPointQueryError(f"Set {NEMPOINT_API_KEY_ENV} before querying NemPoint.")
 
     request_url = url or os.getenv('NEMPOINT_URL', NEMPOINT_URL)
     payload = {'query': query_string, 'key': resolved_api_key, 'format': 'csv'}
     try:
-        response = requests.post(request_url, params=payload, timeout=timeout, verify = False)
-        response.raise_for_status()
-        data = pd.read_csv(io.StringIO(response.text))
+        if cached_text is not None:
+            response_text = cached_text
+        else:
+            response = requests.post(request_url, params=payload, timeout=timeout, verify = False)
+            response.raise_for_status()
+            response_text = response.text
+        data = pd.read_csv(io.StringIO(response_text))
     except (requests.RequestException, pd.errors.ParserError, ValueError) as exc:
         raise NemPointQueryError("NemPoint query failed") from exc
 
@@ -73,6 +103,10 @@ def qt_post_request(
             raise NemPointQueryError(
                 f"NemPoint response is missing columns: {sorted(missing_columns)}"
             )
+    # Only write to the cache after the response has validated.
+    if cache_file is not None and cached_text is None:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_bytes(gzip.compress(response_text.encode("utf-8")))
     return data
 
 
